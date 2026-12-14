@@ -57,6 +57,8 @@ def read_root() -> Dict[str, str]:
     }
 
 @app.get("/health", summary="Health check endpoint")
+# Heroku AppLink's service mesh probes /healthcheck by default.
+@app.get("/healthcheck", include_in_schema=False)
 def get_health() -> Dict[str, str]:
     """
     A simple health check endpoint.

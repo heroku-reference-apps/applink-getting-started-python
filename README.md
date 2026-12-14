@@ -54,7 +54,7 @@ If you try to access an endpoint under the `/api` prefix directly in your browse
 ### 3. API Endpoints
 
 - **GET /** - A public welcome page.
-- **GET /health** - A public health check endpoint.
+- **GET /health** - A public health check endpoint (also served at `/healthcheck`, the path the AppLink service mesh probes).
 - **POST /handleDataCloudDataChangeEvent/** - A public webhook for Data Cloud events.
 - **GET /docs** - Interactive Swagger UI for API documentation.
 - **GET /api/accounts/** - (Protected) Retrieve Salesforce accounts from the invoking org.
