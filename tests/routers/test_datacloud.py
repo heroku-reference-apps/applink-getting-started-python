@@ -1,6 +1,4 @@
-import pytest
-from unittest.mock import MagicMock
-import heroku_applink as sdk
+from unittest.mock import MagicMock, patch
 
 # This is a complete, valid payload that matches the Pydantic model
 VALID_REQUEST_DATA = {
@@ -18,41 +16,46 @@ VALID_REQUEST_DATA = {
 }
 
 
-@pytest.mark.asyncio
-async def test_handle_data_cloud_change_event(client):
+def test_handle_data_cloud_change_event(client, monkeypatch):
     """
     Test the /handleDataCloudDataChangeEvent endpoint.
     """
-    context = sdk.get_client_context()
-    data_cloud = context.data_cloud
+    monkeypatch.delenv("DATA_CLOUD_ORG", raising=False)
+    monkeypatch.delenv("DATA_CLOUD_QUERY", raising=False)
 
-    mock_event = MagicMock(count=1, schemas=[], events=[MagicMock()])
-    data_cloud.parse_data_action_event.return_value = mock_event
-
-    response = client.post("/handleDataCloudDataChangeEvent/", json=VALID_REQUEST_DATA)
+    with patch("app.routers.datacloud.get_authorization") as get_authorization:
+        response = client.post("/handleDataCloudDataChangeEvent/", json=VALID_REQUEST_DATA)
 
     assert response.status_code == 204
-    data_cloud.parse_data_action_event.assert_called_once_with(VALID_REQUEST_DATA)
+    get_authorization.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_handle_data_cloud_change_event_with_query(client, monkeypatch):
+def test_handle_data_cloud_change_event_invalid_payload(client):
+    """
+    Test the /handleDataCloudDataChangeEvent endpoint with a malformed payload.
+    """
+    response = client.post("/handleDataCloudDataChangeEvent/", json={"events": []})
+
+    assert response.status_code == 422
+
+
+def test_handle_data_cloud_change_event_with_query(client, monkeypatch):
     """
     Test the /handleDataCloudDataChangeEvent endpoint when env vars are set.
     """
     monkeypatch.setenv("DATA_CLOUD_ORG", "my-dc-org")
     monkeypatch.setenv("DATA_CLOUD_QUERY", "SELECT Id FROM SomeObject")
 
-    context = sdk.get_client_context()
-    data_cloud = context.data_cloud
-    app_link_addon = context.addons.applink
+    authorization = MagicMock()
+    mock_sf = MagicMock()
 
-    mock_event = MagicMock(count=1, schemas=[], events=[MagicMock()])
-    data_cloud.parse_data_action_event.return_value = mock_event
-
-    response = client.post("/handleDataCloudDataChangeEvent/", json=VALID_REQUEST_DATA)
+    with patch("app.routers.datacloud.get_authorization", return_value=authorization) as get_authorization, \
+         patch("app.routers.datacloud.salesforce_client", return_value=mock_sf) as salesforce_client:
+        response = client.post("/handleDataCloudDataChangeEvent/", json=VALID_REQUEST_DATA)
 
     assert response.status_code == 204
-    app_link_addon.get_authorization.assert_called_once_with("my-dc-org")
-    mock_org = await app_link_addon.get_authorization()
-    mock_org.data_cloud_api.query.assert_called_once_with("SELECT Id FROM SomeObject")
+    get_authorization.assert_called_once_with("my-dc-org")
+    salesforce_client.assert_called_once_with(authorization)
+    mock_sf.restful.assert_called_once_with(
+        "ssot/query-sql", method="POST", json={"sql": "SELECT Id FROM SomeObject"}
+    )

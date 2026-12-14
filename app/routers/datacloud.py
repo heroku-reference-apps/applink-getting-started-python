@@ -2,11 +2,16 @@
 This router handles the /handleDataCloudDataChangeEvent endpoint, which acts as a
 webhook for Salesforce Data Cloud Data Action events.
 """
-from fastapi import APIRouter, Request, Response
-from pydantic import BaseModel, Field
-from typing import List, Dict, Any, Optional
-import heroku_applink as sdk
+import logging
+from fastapi import APIRouter
+from heroku_applink import get_authorization
+from pydantic import BaseModel
+from typing import List, Dict, Any
 import os
+
+from ..salesforce import salesforce_client
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     tags=["datacloud"],
@@ -28,7 +33,7 @@ class DataCloudRequest(BaseModel):
     schemas: List[DataCloudSchema]
 
 @router.post("/handleDataCloudDataChangeEvent/", status_code=204)
-async def handle_data_cloud_change_event(request: DataCloudRequest) -> None:
+def handle_data_cloud_change_event(request: DataCloudRequest) -> None:
     """
     Handle Data Cloud Data Action events.
 
@@ -41,17 +46,12 @@ async def handle_data_cloud_change_event(request: DataCloudRequest) -> None:
     :return: An empty response with a 204 status code.
     :rtype: None
     """
-    context = sdk.get_client_context()
-    logger = context.logger
-    data_cloud = context.data_cloud
-
-    action_event = data_cloud.parse_data_action_event(request.model_dump())
     logger.info(
-        f"POST /dataCloudDataChangeEvent: {action_event.count} events for schemas "
-        f"{[s.schemaId for s in action_event.schemas] if action_event.schemas else 'n/a'}"
+        f"POST /dataCloudDataChangeEvent: {len(request.events)} events for schemas "
+        f"{[s.schemaId for s in request.schemas] if request.schemas else 'n/a'}"
     )
 
-    for evt in action_event.events:
+    for evt in request.events:
         logger.info(
             f"Got action '{evt.ActionDeveloperName}', event type '{evt.EventType}' "
             f"triggered by {evt.EventPrompt} on object '{evt.SourceObjectDeveloperName}' "
@@ -63,13 +63,13 @@ async def handle_data_cloud_change_event(request: DataCloudRequest) -> None:
     if os.environ.get("DATA_CLOUD_ORG") and os.environ.get("DATA_CLOUD_QUERY"):
         org_name = os.environ["DATA_CLOUD_ORG"]
         query = os.environ["DATA_CLOUD_QUERY"]
-        app_link_addon = context.addons.applink
 
         logger.info(f"Getting '{org_name}' org connection from Heroku AppLink add-on...")
-        org = await app_link_addon.get_authorization(org_name)
+        authorization = get_authorization(org_name)
+        sf = salesforce_client(authorization)
 
-        logger.info(f"Querying org '{org_name}' ({org.id}): {query}")
-        response = await org.data_cloud_api.query(query)
-        logger.info(f"Query response: {response.data}")
+        logger.info(f"Querying org '{org_name}' ({authorization.org.id}): {query}")
+        response = sf.restful("ssot/query-sql", method="POST", json={"sql": query})
+        logger.info(f"Query response: {response}")
 
     return

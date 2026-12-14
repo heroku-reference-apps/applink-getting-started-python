@@ -1,53 +1,55 @@
-import sys
+import base64
+import json
 import pytest
-from unittest.mock import MagicMock, AsyncMock
+from unittest.mock import MagicMock
 from fastapi.testclient import TestClient
 
-# Create a mock object that will act as our fake 'heroku_applink' module
-mock_sdk = MagicMock()
+from app.main import app, sf_app
+from app.salesforce import get_salesforce
 
-# Define a dummy middleware class that has the same structure as the real one.
-class DummyIntegrationAsgiMiddleware:
-    def __init__(self, app, config=None):
-        self.app = app
-    
-    async def __call__(self, scope, receive, send):
-        await self.app(scope, receive, send)
 
-# Attach the DUMMY class to our FAKE module.
-mock_sdk.IntegrationAsgiMiddleware = DummyIntegrationAsgiMiddleware
-
-# Now, put the fake module in place.
-sys.modules['heroku_applink'] = mock_sdk
-
-def pytest_configure(config):
+def make_client_context_header(access_token="TOKEN_123"):
     """
-    This function is called by pytest during startup.
-    It programmatically disables the 'anyio' plugin, which
-    conflicts with the 'pytest-asyncio' plugin we need.
+    Builds an x-client-context header like the one AppLink adds to invocations
+    from Salesforce.
     """
-    config.addinivalue_line("markers", "asyncio: mark a test as being asyncio-driven.")
-    if "anyio" in config.pluginmanager.list_name_plugin():
-        config.pluginmanager.unregister(name="anyio")
+    context = {
+        "version": "1.0",
+        "requestId": "00DJS0000000123ABC-request",
+        "accessToken": access_token,
+        "apiVersion": "62.0",
+        "namespace": "",
+        "orgId": "00DJS0000000123ABC",
+        "orgDomainUrl": "https://example.my.salesforce.com",
+        "userContext": {
+            "userId": "005JS000000H123",
+            "username": "user@example.com",
+        },
+    }
+    if access_token is None:
+        del context["accessToken"]
+    return base64.b64encode(json.dumps(context).encode()).decode()
+
 
 @pytest.fixture
-def client(monkeypatch):
+def sf():
     """
-    This is the master fixture that all tests will use.
+    A mock simple-salesforce client, injected into every route that depends
+    on `get_salesforce`.
     """
-    import heroku_applink as sdk
+    mock_sf = MagicMock()
+    mock_sf.sf_version = "62.0"
+    mock_sf.headers = {"Authorization": "Bearer TOKEN_123"}
+    sf_app.dependency_overrides[get_salesforce] = lambda: mock_sf
+    yield mock_sf
+    sf_app.dependency_overrides.clear()
 
-    mock_context = MagicMock()
-    mock_context.data_api = AsyncMock()
-    mock_context.org = AsyncMock()
-    mock_context.org.data_api = mock_context.data_api
-    mock_context.logger = MagicMock()
-    mock_context.data_cloud = MagicMock()
-    mock_context.addons.applink = AsyncMock()
 
-    monkeypatch.setattr(sdk, "get_client_context", lambda: mock_context)
-    
-    from app.main import app
-    
-    with TestClient(app) as c:
+@pytest.fixture
+def client():
+    """
+    A test client for the app. Requests carry a valid x-client-context header
+    by default.
+    """
+    with TestClient(app, headers={"x-client-context": make_client_context_header()}) as c:
         yield c

@@ -1,28 +1,19 @@
-import pytest
-from unittest.mock import MagicMock
-from fastapi import HTTPException
-import heroku_applink as sdk
+def _composite_success():
+    return {
+        "compositeResponse": [
+            {"referenceId": "account", "httpStatusCode": 201, "body": {"id": "acc1", "success": True}},
+            {"referenceId": "contact", "httpStatusCode": 201, "body": {"id": "con1", "success": True}},
+            {"referenceId": "serviceCase", "httpStatusCode": 201, "body": {"id": "case1", "success": True}},
+            {"referenceId": "followupCase", "httpStatusCode": 201, "body": {"id": "case2", "success": True}},
+        ]
+    }
 
-@pytest.mark.asyncio
-async def test_create_unit_of_work(client):
+
+def test_create_unit_of_work(client, sf):
     """
     Test the /unitofwork endpoint.
     """
-    context = sdk.get_client_context()
-    data_api = context.org.data_api
-    
-    mock_uow = MagicMock()
-    # THIS IS THE FIX:
-    # We replace the default async method with a synchronous MagicMock
-    # to correctly mimic the real SDK's behavior.
-    data_api.new_unit_of_work = MagicMock(return_value=mock_uow)
-    
-    commit_result = MagicMock()
-    commit_result.get.side_effect = [
-        MagicMock(id="acc1"), MagicMock(id="con1"),
-        MagicMock(id="case1"), MagicMock(id="case2"),
-    ]
-    data_api.commit_unit_of_work.return_value = commit_result
+    sf.restful.return_value = _composite_success()
 
     request_data = {
         "data": {
@@ -35,27 +26,36 @@ async def test_create_unit_of_work(client):
 
     assert response.status_code == 201
     assert response.json() == {"success": True}
-    data_api.new_unit_of_work.assert_called_once()
-    data_api.commit_unit_of_work.assert_called_once_with(mock_uow)
-    context.org.request.assert_called_once()
 
-@pytest.mark.asyncio
-async def test_create_unit_of_work_no_callback(client):
+    sf.restful.assert_called_once()
+    args, kwargs = sf.restful.call_args
+    assert args == ("composite",)
+    assert kwargs["method"] == "POST"
+    body = kwargs["json"]
+    assert body["allOrNone"] is True
+    subrequests = body["compositeRequest"]
+    assert [r["referenceId"] for r in subrequests] == ["account", "contact", "serviceCase", "followupCase"]
+    assert subrequests[0]["url"] == "/services/data/v62.0/sobjects/Account"
+    assert subrequests[0]["body"] == {"Name": "Test Account"}
+    assert subrequests[1]["body"]["AccountId"] == "@{account.id}"
+    assert subrequests[3]["body"]["ParentId"] == "@{serviceCase.id}"
+
+    sf.session.post.assert_called_once_with(
+        "http://localhost/callback",
+        json={
+            "accountId": "acc1",
+            "contactId": "con1",
+            "cases": {"serviceCaseId": "case1", "followupCaseId": "case2"},
+        },
+        headers=sf.headers,
+    )
+
+
+def test_create_unit_of_work_no_callback(client, sf):
     """
     Test the /unitofwork endpoint when no callbackUrl is provided.
     """
-    context = sdk.get_client_context()
-    data_api = context.org.data_api
-    
-    mock_uow = MagicMock()
-    data_api.new_unit_of_work = MagicMock(return_value=mock_uow)
-    
-    commit_result = MagicMock()
-    commit_result.get.side_effect = [
-        MagicMock(id="acc1"), MagicMock(id="con1"),
-        MagicMock(id="case1"), MagicMock(id="case2"),
-    ]
-    data_api.commit_unit_of_work.return_value = commit_result
+    sf.restful.return_value = _composite_success()
 
     request_data = {
         "data": {
@@ -68,20 +68,14 @@ async def test_create_unit_of_work_no_callback(client):
 
     assert response.status_code == 201
     assert response.json() == {"success": True}
-    context.org.request.assert_not_called()
+    sf.session.post.assert_not_called()
 
-@pytest.mark.asyncio
-async def test_create_unit_of_work_commit_fails(client):
+
+def test_create_unit_of_work_commit_fails(client, sf):
     """
-    Test the /unitofwork endpoint when the commit fails.
+    Test the /unitofwork endpoint when the request to Salesforce fails.
     """
-    context = sdk.get_client_context()
-    data_api = context.org.data_api
-    
-    mock_uow = MagicMock()
-    data_api.new_unit_of_work = MagicMock(return_value=mock_uow)
-    
-    data_api.commit_unit_of_work.side_effect = Exception("Commit failed!")
+    sf.restful.side_effect = Exception("Commit failed!")
 
     request_data = {
         "data": {
@@ -90,11 +84,41 @@ async def test_create_unit_of_work_commit_fails(client):
         }
     }
 
-    # The TestClient will not re-raise the HTTPException.
-    # Instead, it will return a Response object with the 500 status code.
     response = client.post("/api/unitofwork/", json=request_data)
 
     assert response.status_code == 500
     assert "Commit failed!" in response.json()["detail"]
-        
-    context.logger.error.assert_called_once()
+
+
+def test_create_unit_of_work_subrequest_fails(client, sf):
+    """
+    Test the /unitofwork endpoint when a subrequest fails and the transaction
+    is rolled back.
+    """
+    sf.restful.return_value = {
+        "compositeResponse": [
+            {
+                "referenceId": "account",
+                "httpStatusCode": 400,
+                "body": [{"errorCode": "PROCESSING_HALTED", "message": "Rolled back"}],
+            },
+            {
+                "referenceId": "contact",
+                "httpStatusCode": 400,
+                "body": [{"errorCode": "REQUIRED_FIELD_MISSING", "message": "Required fields are missing: [LastName]"}],
+            },
+        ]
+    }
+
+    request_data = {
+        "data": {
+            "accountName": "Test Account", "lastName": "Test",
+            "subject": "Test Case", "callbackUrl": "http://localhost/callback"
+        }
+    }
+
+    response = client.post("/api/unitofwork/", json=request_data)
+
+    assert response.status_code == 500
+    assert "REQUIRED_FIELD_MISSING" in response.json()["detail"]
+    sf.session.post.assert_not_called()
