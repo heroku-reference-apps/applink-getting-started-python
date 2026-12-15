@@ -4,20 +4,22 @@ This module is the main entry point for the AppLink Python Starter aplication.
 It initializes a main FastAPI application for public endpoints and mounts a
 sub-application for all endpoints that require Salesforce context.
 """
-import heroku_applink as sdk
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from typing import Dict
+import logging
 import yaml
 
 from .routers import accounts, unitofwork, datacloud
+from .salesforce import get_invocation_context
+
+logging.basicConfig(level=logging.INFO)
 
 # --- Protected Salesforce App ---
-# All routers and middleware that require Salesforce context are attached here.
-sf_app = FastAPI()
-sf_app.add_middleware(sdk.IntegrationAsgiMiddleware, config=sdk.Config())
+# All routers that require Salesforce context are attached here. Every request
+# must carry the x-client-context header that AppLink adds to invocations from
+# Salesforce; requests without it are rejected with a 400.
+sf_app = FastAPI(dependencies=[Depends(get_invocation_context)])
 
-# THIS IS THE FIX:
-# We need to tell the sub-app how to route to these routers.
 sf_app.include_router(accounts.router, prefix="/accounts")
 sf_app.include_router(unitofwork.router, prefix="/unitofwork")
 
@@ -32,7 +34,7 @@ app = FastAPI(
 app.mount("/api", sf_app)
 
 # The Data Cloud router is a webhook, so it's attached to the main app
-# without the Salesforce context middleware.
+# without the Salesforce context dependency.
 app.include_router(datacloud.router)
 
 # Load the OpenAPI spec and attach it to the main app
@@ -55,6 +57,8 @@ def read_root() -> Dict[str, str]:
     }
 
 @app.get("/health", summary="Health check endpoint")
+# Heroku AppLink's service mesh probes /healthcheck by default.
+@app.get("/healthcheck", include_in_schema=False)
 def get_health() -> Dict[str, str]:
     """
     A simple health check endpoint.

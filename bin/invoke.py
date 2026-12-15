@@ -1,7 +1,9 @@
 #!/usr/bin/env python
+import base64
 import sys
 import os
 import json
+import uuid
 import requests
 import argparse
 
@@ -17,18 +19,37 @@ def main():
     parser.add_argument("method", nargs="?", default="GET", help="HTTP method (default: GET)")
     parser.add_argument("api_path", nargs="?", default="/api/accounts/", help="API endpoint path (default: /api/accounts/)")
     parser.add_argument("--data", help="JSON data for POST/PUT requests")
+    parser.add_argument("--username", default="user@example.com", help="Salesforce username of the invoking user (default: user@example.com)")
+    parser.add_argument("--api-version", default="62.0", help="Salesforce API version (default: 62.0)")
 
     args = parser.parse_args()
 
     port = os.environ.get("PORT", "8000")
     url = f"http://localhost:{port}{args.api_path}"
 
+    org_domain_url = args.org_domain
+    if not org_domain_url.startswith(("https://", "http://")):
+        org_domain_url = f"https://{org_domain_url}"
+
+    # Mimic the x-client-context header that AppLink adds to invocations from
+    # Salesforce. The Heroku AppLink SDK decodes it in the app.
+    client_context = {
+        "version": "1.0",
+        "requestId": f"{args.org_id}-{uuid.uuid4()}",
+        "accessToken": args.access_token,
+        "apiVersion": args.api_version,
+        "namespace": "",
+        "orgId": args.org_id,
+        "orgDomainUrl": org_domain_url,
+        "userContext": {
+            "userId": args.user_id,
+            "username": args.username,
+        },
+    }
+
     headers = {
         "Content-Type": "application/json",
-        "Salesforce-Functions-Org-Domain-Url": args.org_domain,
-        "Salesforce-Functions-Access-Token": args.access_token,
-        "Salesforce-Functions-Org-Id": args.org_id,
-        "Salesforce-Functions-User-Id": args.user_id,
+        "x-client-context": base64.b64encode(json.dumps(client_context).encode()).decode(),
     }
 
     try:

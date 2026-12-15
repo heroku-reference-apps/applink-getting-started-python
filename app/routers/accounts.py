@@ -1,10 +1,15 @@
 """
 This router handles the /accounts endpoint.
 """
-import heroku_applink as sdk
-from fastapi import APIRouter
+import logging
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
-from typing import List, Dict, Any
+from simple_salesforce import Salesforce
+from typing import List
+
+from ..salesforce import get_salesforce
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     tags=["accounts"],
@@ -14,38 +19,22 @@ class Account(BaseModel):
     id: str
     name: str
 
-async def _query_accounts(data_api: Any) -> Any:
-    """
-    Private helper function to query for accounts.
-
-    :param data_api: The Data API client from the Heroku AppLink context.
-    :type data_api: Any
-    :return: The result of the SOQL query.
-    :rtype: Any
-    """
-    query = "SELECT Id, Name FROM Account"
-    result = await data_api.query(query)
-    # The print statement is for debugging and can be removed in production.
-    for record in result.records:
-        print("===== account record", record)
-    return result
-
 @router.get("/", response_model=List[Account])
-async def get_accounts() -> List[Account]:
+def get_accounts(sf: Salesforce = Depends(get_salesforce)) -> List[Account]:
     """
     Queries for and then returns all Accounts in the invoking org.
 
-    This endpoint demonstrates how to use the Heroku AppLink SDK to perform
-    a simple SOQL query against the invoking Salesforce organization.
+    This endpoint demonstrates how to use the invocation context from the
+    Heroku AppLink SDK with simple-salesforce to perform a SOQL query against
+    the invoking Salesforce organization.
 
     :return: A list of Account objects.
     :rtype: List[Account]
     """
-    data_api = sdk.get_client_context().data_api
-    result = await _query_accounts(data_api)
-    
-    accounts = [
-        Account(id=record.fields["Id"], name=record.fields["Name"])
-        for record in result.records
+    result = sf.query_all("SELECT Id, Name FROM Account")
+    logger.debug("Queried %d accounts", result["totalSize"])
+
+    return [
+        Account(id=record["Id"], name=record["Name"])
+        for record in result["records"]
     ]
-    return accounts

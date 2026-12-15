@@ -2,10 +2,15 @@
 This router handles the /unitofwork endpoint, demonstrating how to create
 multiple related records in Salesforce in a single transaction.
 """
-from fastapi import APIRouter, HTTPException
+import logging
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from typing import Dict, Any, Optional
-import heroku_applink as sdk
+from simple_salesforce import Salesforce
+from typing import Any, Dict, List, Optional
+
+from ..salesforce import get_salesforce
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     tags=["unitofwork"],
@@ -25,15 +30,72 @@ class UnitOfWorkRequest(BaseModel):
 class UnitOfWorkResponse(BaseModel):
     success: bool
 
-@router.post("/", response_model=UnitOfWorkResponse, status_code=201)
-async def create_unit_of_work(request: UnitOfWorkRequest) -> UnitOfWorkResponse:
-    """
-    Asynchronous API that creates a new Account, Contact, and two related Cases
-    in the invoking Salesforce org using a Unit of Work.
 
-    This demonstrates the SDK's ability to wrap Salesforce's Composite Graph API,
-    allowing for complex, multi-object transactions that either succeed or fail
-    as a single unit.
+def _create(sf: Salesforce, reference_id: str, sobject: str, fields: Dict[str, Any]) -> Dict[str, Any]:
+    """Builds a Composite API subrequest that creates a record."""
+    return {
+        "method": "POST",
+        "url": f"/services/data/v{sf.sf_version}/sobjects/{sobject}",
+        "referenceId": reference_id,
+        "body": fields,
+    }
+
+
+def _build_composite_request(sf: Salesforce, data: UnitOfWorkData) -> Dict[str, Any]:
+    """
+    Builds a Composite API request that creates an Account, a Contact, and two
+    related Cases. Later subrequests reference the IDs of earlier ones with
+    ``@{referenceId.id}``, and ``allOrNone`` rolls back every record if any
+    subrequest fails.
+    """
+    return {
+        "allOrNone": True,
+        "compositeRequest": [
+            _create(sf, "account", "Account", {"Name": data.accountName}),
+            _create(sf, "contact", "Contact", {
+                "FirstName": data.firstName,
+                "LastName": data.lastName,
+                "AccountId": "@{account.id}",
+            }),
+            _create(sf, "serviceCase", "Case", {
+                "Subject": data.subject,
+                "Description": data.description,
+                "Origin": "Web", "Status": "New",
+                "AccountId": "@{account.id}", "ContactId": "@{contact.id}",
+            }),
+            _create(sf, "followupCase", "Case", {
+                "ParentId": "@{serviceCase.id}",
+                "Subject": "Follow Up", "Description": "Follow up with Customer",
+                "Origin": "Web", "Status": "New",
+                "AccountId": "@{account.id}", "ContactId": "@{contact.id}",
+            }),
+        ],
+    }
+
+
+def _created_ids(composite_response: List[Dict[str, Any]]) -> Dict[str, str]:
+    """
+    Maps each subrequest's reference ID to the ID of the record it created.
+
+    :raises RuntimeError: If any subrequest failed.
+    """
+    errors = [r["body"] for r in composite_response if not 200 <= r["httpStatusCode"] <= 299]
+    if errors:
+        raise RuntimeError(errors)
+    return {r["referenceId"]: r["body"]["id"] for r in composite_response}
+
+
+@router.post("/", response_model=UnitOfWorkResponse, status_code=201)
+def create_unit_of_work(
+    request: UnitOfWorkRequest, sf: Salesforce = Depends(get_salesforce)
+) -> UnitOfWorkResponse:
+    """
+    API that creates a new Account, Contact, and two related Cases in the
+    invoking Salesforce org in a single transaction.
+
+    This demonstrates using the Salesforce Composite API through
+    simple-salesforce for complex, multi-object transactions that either
+    succeed or fail as a single unit.
 
     :param request: The request body containing the data for the new records.
     :type request: UnitOfWorkRequest
@@ -41,68 +103,30 @@ async def create_unit_of_work(request: UnitOfWorkRequest) -> UnitOfWorkResponse:
     :return: A confirmation of success.
     :rtype: UnitOfWorkResponse
     """
-    context = sdk.get_client_context()
-    org = context.org
-    data_api = org.data_api
-    logger = context.logger
-
     logger.info(f"POST /unitofwork {request.data}")
 
-    uow = data_api.new_unit_of_work()
-
-    account_id = uow.register_create({
-        "type": "Account",
-        "fields": {"Name": request.data.accountName},
-    })
-
-    contact_id = uow.register_create({
-        "type": "Contact",
-        "fields": {
-            "FirstName": request.data.firstName,
-            "LastName": request.data.lastName,
-            "AccountId": account_id,
-        },
-    })
-
-    service_case_id = uow.register_create({
-        "type": "Case",
-        "fields": {
-            "Subject": request.data.subject,
-            "Description": request.data.description,
-            "Origin": "Web", "Status": "New",
-            "AccountId": account_id, "ContactId": contact_id,
-        },
-    })
-
-    followup_case_id = uow.register_create({
-        "type": "Case",
-        "fields": {
-            "ParentId": service_case_id,
-            "Subject": "Follow Up", "Description": "Follow up with Customer",
-            "Origin": "Web", "Status": "New",
-            "AccountId": account_id, "ContactId": contact_id,
-        },
-    })
-
     try:
-        response = await data_api.commit_unit_of_work(uow)
+        result = sf.restful(
+            "composite", method="POST", json=_build_composite_request(sf, request.data)
+        )
+        ids = _created_ids(result["compositeResponse"])
 
         callback_response_body = {
-            "accountId": response.get(account_id).id,
-            "contactId": response.get(contact_id).id,
+            "accountId": ids["account"],
+            "contactId": ids["contact"],
             "cases": {
-                "serviceCaseId": response.get(service_case_id).id,
-                "followupCaseId": response.get(followup_case_id).id,
+                "serviceCaseId": ids["serviceCase"],
+                "followupCaseId": ids["followupCase"],
             },
         }
 
         if request.data.callbackUrl:
-            opts = {
-                "method": "POST",
-                "json": callback_response_body,
-                "headers": {"Content-Type": "application/json"},
-            }
-            callback_response = await org.request(request.data.callbackUrl, opts)
+            # The callback is made with the invoking user's credentials.
+            callback_response = sf.session.post(
+                request.data.callbackUrl,
+                json=callback_response_body,
+                headers=sf.headers,
+            )
             logger.info(callback_response)
 
     except Exception as e:

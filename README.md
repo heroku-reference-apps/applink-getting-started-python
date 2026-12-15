@@ -18,7 +18,7 @@ The Heroku AppLink Python app template is a [FastAPI](https://fastapi.tiangolo.c
 
 ### Prerequisites
 
-- Python 3.8+
+- Python 3.12+
 - `pip` for package management
 - Git
 - Heroku CLI (for deployment)
@@ -49,12 +49,12 @@ uvicorn app.main:app --reload
 Your app will be available at `http://localhost:8000`. When you visit this URL, you will see a welcome message.
 
 #### A Note on Local Errors
-If you try to access an endpoint under the `/api` prefix directly in your browser (e.g., `http://localhost:8000/api/accounts/`), you will see a `ValueError: x-client-context not set` error. This is expected behavior. The AppLink middleware is protecting these endpoints, and they require Salesforce context headers to be present. The `invoke.py` script is designed to provide these headers for local testing.
+If you try to access an endpoint under the `/api` prefix directly in your browser (e.g., `http://localhost:8000/api/accounts/`), you will get a `400` response saying `The x-client-context header is missing.` This is expected behavior. These endpoints use the [Heroku AppLink SDK](https://github.com/heroku/heroku-applink-python) to decode the `x-client-context` header that AppLink adds to requests invoked from Salesforce, and they call Salesforce with [simple-salesforce](https://github.com/simple-salesforce/simple-salesforce) using the org and access token from that header. The `invoke.py` script is designed to provide this header for local testing.
 
 ### 3. API Endpoints
 
 - **GET /** - A public welcome page.
-- **GET /health** - A public health check endpoint.
+- **GET /health** - A public health check endpoint (also served at `/healthcheck`, the path the AppLink service mesh probes).
 - **POST /handleDataCloudDataChangeEvent/** - A public webhook for Data Cloud events.
 - **GET /docs** - Interactive Swagger UI for API documentation.
 - **GET /api/accounts/** - (Protected) Retrieve Salesforce accounts from the invoking org.
@@ -66,12 +66,12 @@ Visit `http://localhost:8000/docs` to explore the interactive API documentation 
 
 ## Testing with invoke.py
 
-The `bin/invoke.py` script allows you to test your locally running, protected API endpoints with the proper Salesforce client context headers.
+The `bin/invoke.py` script allows you to test your locally running, protected API endpoints with an `x-client-context` header like the one AppLink sends.
 
 ### Usage
 
 ```bash
-./bin/invoke.py ORG_DOMAIN ACCESS_TOKEN ORG_ID USER_ID [METHOD] [API_PATH] [--data DATA]
+./bin/invoke.py ORG_DOMAIN ACCESS_TOKEN ORG_ID USER_ID [METHOD] [API_PATH] [--data DATA] [--username USERNAME] [--api-version API_VERSION]
 ```
 
 ### Examples
